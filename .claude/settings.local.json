@@ -1,8 +1,10 @@
 {
   "permissions": {
     "allow": [
-      "Bash(dir:*)",
-      "Read(//c/Users/zolnoor/Documents/Fortnite Projects/GrowDuck/.verse-docs/**)"
+      "WebSearch",
+      "WebFetch(domain:uefncentral.com)",
+      "Bash(find \"C:\\\\Users\\\\zolnoor\\\\Documents\\\\Fortnite Projects\\\\GrowDuck\\\\.verse-docs\"\" -type f -name \"*.verse \")",
+      "Bash(grep:*)"
     ]
   }
 }

@@ -1,0 +1,386 @@
+using { /Fortnite.com/Devices }
+using { /Fortnite.com/Characters }
+using { /Fortnite.com/Playspaces }
+using { /Verse.org/Simulation }
+using { /UnrealEngine.com/Temporary/Diagnostics }
+using { /UnrealEngine.com/Temporary/SpatialMath }
+
+duck_state := enum:
+    Falling
+    Claimable
+    Following
+    Throwing
+
+duck_init := class:
+    Prop : creative_prop
+    Playspace : fort_playspace
+    WaterHeight : float
+    DuckID : int
+    OnClaimed : event(int)
+    VfxSpawner : ?vfx_spawner_device = false
+    ClaimRadius : float = 100.0
+    FallSpeed : float = 200.0
+    FollowDistance : float = 175.0
+    JumpHeight : float = 150.0
+    DonationVolumes : []volume_device = array{}
+    OnDonated : event(int) = event(int){}
+    DonationTarget : vector3 = vector3{X := 0.0, Y := 0.0, Z := 0.0}
+    NpcRegistry : ?NPCs.npc_registry = false
+    TrailManager : ?duck_trail_manager = false
+
+duck := class:
+    Init : duck_init
+    Value : int = 1
+
+    var State : duck_state = duck_state.Falling
+    # Set by OnPlayerJumped callback, checked and cleared at top of follow loop
+    var JumpPending : logic = false
+    var FollowingPlayer : ?agent = false
+    var VfxTracking : logic = true
+
+    # Set by throw controller when duck is being aimed — pauses follow movement
+    var IsBeingAimed : logic = false
+
+    # Self-reference — set by duck_spawner after creation (Self not available in plain class)
+    var SelfRef : ?duck = false
+
+    # Linked-list trail pointers (set by duck_trail_manager.AttachDuck)
+    var LeaderAgent : ?agent = false        # the player I follow (head duck only)
+    var LeaderDuck : ?duck = false          # the duck I follow (non-head ducks)
+    var FollowerDuck : ?duck = false        # the duck following me (for re-linking)
+
+    # Path buffer — records leader's position each frame for delayed playback
+    var PathBuffer : []vector3 = array{}
+
+    # Fires when duck enters Following state — carries the claiming player
+    TransitionedToFollowing : event(agent) = event(agent){}
+
+    # Internal signal
+    ProximityDetected : event(agent) = event(agent){}
+
+    # Fires when following player enters a donation volume
+    DonationTriggered : event(int) = event(int){}
+
+    # Fires when throw controller detaches this duck for throwing
+    ThrowTriggered : event(int) = event(int){}
+
+    # Fires when throw sequence completes (duck can dispose)
+    ThrowCompleted : event(int) = event(int){}
+
+    # Fired by throw controller when player presses/releases aim
+    AimStarted : event(int) = event(int){}
+    AimReleased : event(int) = event(int){}
+
+    # Main async behavior — call via spawn{Duck.Run()} from your device
+    Run()<suspends> : void =
+        # Teleport VFX to duck position and enable
+        EnableVFX()
+
+        # Spawn VFX tracking loop — follows duck until claimed
+        spawn{TrackDuckWithVfx()}
+
+        # Phase 1: Fall from sky to water surface
+        FallToWater()
+
+        # Phase 2: Float and wait for a player to walk up
+        set State = duck_state.Claimable
+        Print("Duck #{Init.DuckID} claimable")
+        spawn{PollPlayerProximity()}
+        ClaimingPlayer := ProximityDetected.Await()
+
+        # Phase 3: Claimed — stop VFX tracking, notify spawner, follow until donation
+        set State = duck_state.Following
+        TransitionedToFollowing.Signal(ClaimingPlayer)
+        DisableVFX()
+        Init.OnClaimed.Signal(Init.DuckID)
+        set FollowingPlayer = option{ClaimingPlayer}
+        Print("Duck #{Init.DuckID} now following player")
+
+        # Let trail manager set up linked-list pointers (synchronous)
+        if (Manager := Init.TrailManager?, Ref := SelfRef?):
+            Manager.AttachDuck(Ref, ClaimingPlayer)
+        else:
+            set LeaderAgent = option{ClaimingPlayer}
+
+        var WasThrown : logic = false
+        Print("[TrailMovmnt] Duck #{Init.DuckID} entering main race block")
+        race:
+            block:
+                Print("[TrailMovmnt] Duck #{Init.DuckID} FollowTarget starting")
+                FollowTarget()
+            block:
+                CascadeIndex := DonationTriggered.Await()
+                Print("Duck #{Init.DuckID} donation triggered (cascade index {CascadeIndex})")
+                # Cascade delay: wait based on position in chain
+                if (Manager := Init.TrailManager?, CascadeIndex > 0):
+                    Sleep((CascadeIndex * 1.0) * Manager.CascadeDelay)
+            block:
+                ThrowTriggered.Await()
+                set State = duck_state.Throwing
+                set WasThrown = true
+                Print("Duck #{Init.DuckID} throw triggered")
+            block:
+                # Aim state handler — loops forever (never wins the race).
+                # Press → held grenade, Release → back to following.
+                Print("[TrailMovmnt] Duck #{Init.DuckID} aim handler started")
+                loop:
+                    AimStarted.Await()
+                    set IsBeingAimed = true
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} AIM ON — IsBeingAimed=true")
+                    AimReleased.Await()
+                    set IsBeingAimed = false
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} AIM OFF — IsBeingAimed=false")
+
+        if (WasThrown?):
+            # Wait for throw controller to signal completion before disposing
+            ThrowCompleted.Await()
+            Init.Prop.Dispose()
+            Print("Duck #{Init.DuckID} throw completed — disposed")
+        else:
+            # Phase 4: Donate — jump, fly to grow duck, dispose
+            DoDonation(ClaimingPlayer)
+
+    EnableVFX()<suspends> : void =
+        if (Vfx := Init.VfxSpawner?):
+            DuckPos := Init.Prop.GetTransform().Translation
+            if (Vfx.TeleportTo[DuckPos, IdentityRotation()]) {}
+            Vfx.Enable()
+
+    DisableVFX()<suspends> : void =
+        if (Vfx := Init.VfxSpawner?):
+            Vfx.Disable()
+            Print("[Duck] Spawn VFX Disabled")
+
+    # VFX tracking loop — teleports VFX to duck each frame until VfxTracking is set to false
+    TrackDuckWithVfx()<suspends> : void =
+        if (Vfx := Init.VfxSpawner?):
+            loop:
+                if (VfxTracking?):
+                    DuckPos := Init.Prop.GetTransform().Translation
+                    if (Vfx.TeleportTo[DuckPos, IdentityRotation()]) {}
+                    Vfx.Restart()
+                    Sleep(0.0166666667)
+                else:
+                    break
+
+    FallToWater()<suspends> : void =
+        StartPos := Init.Prop.GetTransform().Translation
+        StartRot := Init.Prop.GetTransform().Rotation
+        TargetPos := vector3{X := StartPos.X, Y := StartPos.Y, Z := Init.WaterHeight}
+        FallDist := StartPos.Z - Init.WaterHeight
+        if (FallDist > 0.0, Init.FallSpeed > 0.0):
+            FallTime := FallDist / Init.FallSpeed
+            Init.Prop.MoveTo(TargetPos, StartRot, FallTime)
+        set VfxTracking = false
+        Print("Duck #{Init.DuckID} landed at Z={Init.WaterHeight}")
+
+    PollPlayerProximity()<suspends> : void =
+        RadiusSq := Init.ClaimRadius * Init.ClaimRadius
+        loop:
+            Sleep(0.1)
+            DuckPos := Init.Prop.GetTransform().Translation
+            for (Player : Init.Playspace.GetPlayers()):
+                if (FortChar := Player.GetFortCharacter[]):
+                    PlayerPos := FortChar.GetTransform().Translation
+                    Dx := PlayerPos.X - DuckPos.X
+                    Dy := PlayerPos.Y - DuckPos.Y
+                    if (Dx * Dx + Dy * Dy <= RadiusSq):
+                        ProximityDetected.Signal(Player)
+            # NPC agents from shared registry can also claim ducks
+            if (Registry := Init.NpcRegistry?):
+                for (NpcAgent : Registry.NpcAgents):
+                    if (NpcChar := NpcAgent.GetFortCharacter[]):
+                        NpcPos := NpcChar.GetTransform().Translation
+                        Dx := NpcPos.X - DuckPos.X
+                        Dy := NpcPos.Y - DuckPos.Y
+                        if (Dx * Dx + Dy * Dy <= RadiusSq):
+                            ProximityDetected.Signal(NpcAgent)
+
+    # Trim path buffer to prevent unbounded memory growth
+    PrunePathBuffer(KeepCount : int) : void =
+        KeepFrom := PathBuffer.Length - KeepCount
+        var Trimmed : []vector3 = array{}
+        for (I := KeepFrom..PathBuffer.Length - 1):
+            if (Pos := PathBuffer[I]):
+                set Trimmed += array{Pos}
+        set PathBuffer = Trimmed
+
+    # Follow logic — head duck uses path buffer with delay from player,
+    # non-head ducks chase leader duck directly. Whole trail moves as one unit.
+    FollowTarget()<suspends> : void =
+        # Get delay frames from trail manager (default 30 = 0.5s at 60fps)
+        var DelayFrames : int = 30
+        if (Manager := Init.TrailManager?):
+            set DelayFrames = Manager.TrailDelayFrames
+
+        # Jump subscription — only for head duck following a player
+        # DISABLED: duck jump now handled naturally via PathBuffer Z tracking
+        # if (Agent := LeaderAgent?, FortChar := Agent.GetFortCharacter[]):
+        #     FortChar.JumpedEvent().Subscribe(OnPlayerJumped)
+        Print("[TrailMovmnt] Duck #{Init.DuckID} jump subscription DISABLED — using PathBuffer Z instead")
+
+        # Volume subscription: only needed when no trail manager (legacy fallback)
+        var SubscribeVolumes : logic = true
+        if (Init.TrailManager?):
+            set SubscribeVolumes = false
+        if (SubscribeVolumes?):
+            for (Volume : Init.DonationVolumes):
+                Volume.AgentEntersEvent.Subscribe(OnVolumeEntered)
+
+        FollowDist := Init.FollowDistance
+        FollowDistSq := FollowDist * FollowDist
+
+        Print("[TrailMovmnt] Duck #{Init.DuckID} entering follow loop, DelayFrames={DelayFrames}")
+        var TickCount : int = 0
+
+        loop:
+            set TickCount = TickCount + 1
+            # Record path buffer every tick (even if jump interrupts movement)
+            var TargetPos : ?vector3 = false
+
+            # Head duck: record player position, read from buffer with delay
+            if (Agent := LeaderAgent?):
+                if (FortChar := Agent.GetFortCharacter[]):
+                    set PathBuffer += array{FortChar.GetTransform().Translation}
+                else:
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: LeaderAgent set but GetFortCharacter failed tick={TickCount}")
+                ReadIndex := PathBuffer.Length - DelayFrames
+                if (ReadIndex >= 0, Pos := PathBuffer[ReadIndex]):
+                    set TargetPos = option{vector3{X := Pos.X, Y := Pos.Y, Z := Pos.Z - 30.0}}
+                else:
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: ReadIndex={ReadIndex} out of range, buffer={PathBuffer.Length} tick={TickCount}")
+                if (PathBuffer.Length > DelayFrames * 3):
+                    PrunePathBuffer(DelayFrames + 10)
+
+            # Non-head duck: chase leader duck directly (no delay)
+            else if (TargetDuck := LeaderDuck?):
+                set TargetPos = option{TargetDuck.Init.Prop.GetTransform().Translation}
+
+            # No leader at all — duck is orphaned
+            else:
+                if (TickCount <= 3 or Mod[TickCount, 60] = 0):
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no LeaderAgent and no LeaderDuck — orphaned tick={TickCount}")
+
+            # Jump check — flag set by callback, handled inline (no race, no spawn)
+            if (JumpPending?):
+                set JumpPending = false
+                Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP START tick={TickCount}")
+                JumpStart := Init.Prop.GetTransform().Translation
+                JumpRot := Init.Prop.GetTransform().Rotation
+                JumpHeight := Init.JumpHeight
+                JumpTop := vector3{X := JumpStart.X, Y := JumpStart.Y, Z := JumpStart.Z + JumpHeight}
+                Init.Prop.MoveTo(JumpTop, JumpRot, 0.15)
+                Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP APEX reached")
+                Init.Prop.MoveTo(JumpStart, JumpRot, 0.15)
+                Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP LANDED tick={TickCount}")
+            # Held grenade: lerp toward character's hand position
+            else if (IsBeingAimed?):
+                if (TickCount <= 3 or Mod[TickCount, 60] = 0):
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} aim tick={TickCount}")
+                if (Agent := FollowingPlayer?):
+                    if (FortChar := Agent.GetFortCharacter[]):
+                        CharTransform := FortChar.GetTransform()
+                        Forward := CharTransform.Rotation.GetLocalForward() * 30.0
+                        Right := CharTransform.Rotation.GetLocalRight() * 40.0
+                        Up := vector3{X := 0.0, Y := 0.0, Z := 80.0}
+                        HandTarget := CharTransform.Translation + Forward + Right + Up
+                        DuckPos := Init.Prop.GetTransform().Translation
+                        Alpha := 0.2
+                        NewPos := vector3{
+                            X := DuckPos.X + (HandTarget.X - DuckPos.X) * Alpha,
+                            Y := DuckPos.Y + (HandTarget.Y - DuckPos.Y) * Alpha,
+                            Z := DuckPos.Z + (HandTarget.Z - DuckPos.Z) * Alpha}
+                        if (Init.Prop.TeleportTo[NewPos, CharTransform.Rotation]) {}
+                    else:
+                        Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: aimed but GetFortCharacter failed")
+                else:
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: aimed but no FollowingPlayer")
+                Sleep(0.0166666667)
+            else if (Target := TargetPos?):
+                DuckPos := Init.Prop.GetTransform().Translation
+                Dx := Target.X - DuckPos.X
+                Dy := Target.Y - DuckPos.Y
+                DistSq := Dx * Dx + Dy * Dy
+                if (DistSq > FollowDistSq):
+                    Dist := Sqrt(DistSq)
+                    Ratio := (Dist - FollowDist) / Dist
+                    NewPos := vector3{
+                        X := DuckPos.X + Dx * Ratio,
+                        Y := DuckPos.Y + Dy * Ratio,
+                        Z := Target.Z}
+                    LookYaw := ArcTan(Dy, Dx)
+                    UpAxis := vector3{X := 0.0, Y := 0.0, Z := 1.0}
+                    LookRot := MakeRotation(UpAxis, LookYaw)
+                    Sleep(0.1)
+                    Init.Prop.MoveTo(NewPos, LookRot, 0.15)
+                else:
+                    Sleep(0.15)
+            else:
+                if (TickCount <= 3 or Mod[TickCount, 60] = 0):
+                    Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no target — IsBeingAimed=false, TargetPos=false tick={TickCount}")
+                Sleep(0.15)
+
+    # Legacy follow — kept for backwards compat when no trail manager is present
+    FollowPlayer(Player : agent)<suspends> : void =
+        FollowDist := Init.FollowDistance
+        FollowDistSq := FollowDist * FollowDist
+
+        # DISABLED: duck jump now handled naturally via PathBuffer Z tracking
+        # if (FortChar := Player.GetFortCharacter[]):
+        #     FortChar.JumpedEvent().Subscribe(OnPlayerJumped)
+
+        # Subscribe to donation volume enter events
+        for (Volume : Init.DonationVolumes):
+            #Volume.TriggeredEvent.Subscribe(OnVolumeEntered)
+            #AgentEntersEvent<public>:listenable(agent) = external {}
+            Volume.AgentEntersEvent.Subscribe(OnVolumeEntered)
+
+        loop:
+            if (JumpPending?):
+                set JumpPending = false
+                JumpStart := Init.Prop.GetTransform().Translation
+                JumpRot := Init.Prop.GetTransform().Rotation
+                JumpHeight := Init.JumpHeight
+                JumpTop := vector3{X := JumpStart.X, Y := JumpStart.Y, Z := JumpStart.Z + JumpHeight}
+                Init.Prop.MoveTo(JumpTop, JumpRot, 0.15)
+                Init.Prop.MoveTo(JumpStart, JumpRot, 0.15)
+            else if (FortChar := Player.GetFortCharacter[]):
+                PlayerPos := FortChar.GetTransform().Translation
+                DuckPos := Init.Prop.GetTransform().Translation
+                Dx := PlayerPos.X - DuckPos.X
+                Dy := PlayerPos.Y - DuckPos.Y
+                DistSq := Dx * Dx + Dy * Dy
+                if (DistSq > FollowDistSq):
+                    Dist := Sqrt(DistSq)
+                    Ratio := (Dist - FollowDist) / Dist
+                    TargetPos := vector3{
+                        X := DuckPos.X + Dx * Ratio,
+                        Y := DuckPos.Y + Dy * Ratio,
+                        Z := PlayerPos.Z - 20.0}
+                    LookYaw := ArcTan(Dy, Dx)
+                    UpAxis := vector3{X := 0.0, Y := 0.0, Z := 1.0}
+                    LookRot := MakeRotation(UpAxis, LookYaw)
+                    Sleep(0.1)
+                    Init.Prop.MoveTo(TargetPos, LookRot, 0.15)
+                else:
+                    Sleep(0.15)
+            else:
+                Sleep(0.15)
+
+    OnVolumeEntered(EnteredAgent : agent) : void =
+        Print("[Duck] Volume Entered triggered!")
+        if (Following := FollowingPlayer?, EnteredAgent = Following):
+            DonationTriggered.Signal(0)
+
+    DoDonation(Player : agent)<suspends> : void =
+        DuckPos := Init.Prop.GetTransform().Translation
+        JumpPos := vector3{X := DuckPos.X, Y := DuckPos.Y, Z := DuckPos.Z + Init.JumpHeight}
+        Init.Prop.MoveTo(JumpPos, Init.Prop.GetTransform().Rotation, 0.2)
+        Init.Prop.MoveTo(Init.DonationTarget, Init.Prop.GetTransform().Rotation, 0.5)
+        Init.OnDonated.Signal(Value)
+        Init.Prop.Dispose()
+        Print("Duck #{Init.DuckID} donated!")
+
+    OnPlayerJumped(Char : fort_character) : void =
+        Print("[TrailMovmnt] Duck #{Init.DuckID} OnPlayerJumped fired — setting JumpPending")
+        set JumpPending = true
