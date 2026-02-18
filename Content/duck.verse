@@ -28,6 +28,11 @@ duck_init := class:
     DonationTarget : vector3 = vector3{X := 0.0, Y := 0.0, Z := 0.0}
     NpcRegistry : ?NPCs.npc_registry = false
     TrailManager : ?duck_trail_manager = false
+    # Throw arc config
+    ThrowSpeed : float = 2000.0        # initial velocity in cm/s
+    ThrowAngle : float = 0.6           # launch angle in radians (~35 degrees)
+    ThrowGravity : float = 980.0       # gravity in cm/s²
+    ThrowKeyframes : int = 10          # number of arc samples
 
 duck := class:
     Init : duck_init
@@ -133,8 +138,8 @@ duck := class:
                     Print("[TrailMovmnt] Duck #{Init.DuckID} AIM OFF — IsBeingAimed=false")
 
         if (WasThrown?):
-            # Wait for throw controller to signal completion before disposing
-            ThrowCompleted.Await()
+            # Animate the parabolic throw arc, then dispose
+            AnimateThrow(ClaimingPlayer)
             Init.Prop.Dispose()
             Print("Duck #{Init.DuckID} throw completed — disposed")
         else:
@@ -426,6 +431,85 @@ duck := class:
         Init.OnDonated.Signal(Value)
         Init.Prop.Dispose()
         Print("Duck #{Init.DuckID} donated!")
+
+    # Animate duck along a parabolic grenade arc using keyframed animation
+    AnimateThrow(Player : agent)<suspends> : void =
+        Print("[TrailMovmnt] Duck #{Init.DuckID} AnimateThrow starting")
+
+        # Stop any lingering animation from the follow loop before we start
+        if (AC := Init.Prop.GetAnimationController[]):
+            AC.Stop()
+            Print("[TrailMovmnt] Duck #{Init.DuckID} stopped previous animation")
+
+        # Brief yield to let the engine finish cancelling the follow loop's animation
+        Sleep(0.033)
+
+        # Get player's aim direction
+        if (FortChar := Player.GetFortCharacter[]):
+            CharTransform := FortChar.GetTransform()
+            AimForward := CharTransform.Rotation.GetLocalForward()
+            UpAxis := vector3{X := 0.0, Y := 0.0, Z := 1.0}
+
+            # Compute initial velocity components
+            HorizontalSpeed := Init.ThrowSpeed * Cos(Init.ThrowAngle)
+            VerticalSpeed := Init.ThrowSpeed * Sin(Init.ThrowAngle)
+            Vx := HorizontalSpeed * AimForward.X
+            Vy := HorizontalSpeed * AimForward.Y
+            Vz := VerticalSpeed
+
+            # Total flight time: time until Z returns to launch height
+            # 0 = Vz*t - 0.5*g*t^2  =>  t = 2*Vz/g
+            TotalTime := 2.0 * Vz / Init.ThrowGravity
+            NumKeyframes := Init.ThrowKeyframes
+            TimePerKeyframe := TotalTime / (NumKeyframes * 1.0)
+
+            Print("[TrailMovmnt] Duck #{Init.DuckID} throw params: Vx={Vx} Vy={Vy} Vz={Vz} TotalTime={TotalTime} TimePerKF={TimePerKeyframe}")
+
+            # Tumble axis: perpendicular to throw direction (right vector)
+            # cross(forward_xy, up) = (Fy, -Fx, 0)
+            TumbleAxis := vector3{X := AimForward.Y, Y := -1.0 * AimForward.X, Z := 0.0}
+            TotalSpin := 4.0 * PiFloat  # 2 full rotations during flight
+            SpinPerStep := TotalSpin / (NumKeyframes * 1.0)
+
+            # Build keyframe array along the parabolic arc
+            var Keyframes : []keyframe_delta = array{}
+            for (I := 1..NumKeyframes):
+                T_prev := ((I - 1) * 1.0) * TimePerKeyframe
+                T_curr := (I * 1.0) * TimePerKeyframe
+                Dt := TimePerKeyframe
+                DeltaX := Vx * Dt
+                DeltaY := Vy * Dt
+                # DeltaZ = Vz*dt - 0.5*g*(t_curr^2 - t_prev^2)
+                # (t_curr^2 - t_prev^2) = (t_curr + t_prev) * dt
+                DeltaZ := Vz * Dt - 0.5 * Init.ThrowGravity * (T_curr + T_prev) * Dt
+                set Keyframes += array{keyframe_delta{
+                    DeltaLocation := vector3{X := DeltaX, Y := DeltaY, Z := DeltaZ},
+                    DeltaRotation := MakeRotation(TumbleAxis, SpinPerStep),
+                    Time := Dt}}
+
+            Print("[TrailMovmnt] Duck #{Init.DuckID} throw arc: {Keyframes.Length} keyframes built")
+
+            # Play the arc animation
+            if (ThrowAC := Init.Prop.GetAnimationController[]):
+                ThrowAC.SetAnimation(Keyframes, ?Mode := animation_mode.OneShot)
+                ThrowAC.Play()
+                Print("[TrailMovmnt] Duck #{Init.DuckID} throw animation Play() called")
+                # Wait for the full flight time — more robust than AwaitNextKeyframe loop
+                Sleep(TotalTime)
+                Print("[TrailMovmnt] Duck #{Init.DuckID} throw arc animation complete")
+            else:
+                # Fallback: just MoveTo the landing spot
+                Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no animation_controller for throw, using MoveTo fallback")
+                LaunchPos := Init.Prop.GetTransform().Translation
+                LandingPos := vector3{
+                    X := LaunchPos.X + Vx * TotalTime,
+                    Y := LaunchPos.Y + Vy * TotalTime,
+                    Z := LaunchPos.Z}
+                Init.Prop.MoveTo(LandingPos, Init.Prop.GetTransform().Rotation, TotalTime)
+                Print("[TrailMovmnt] Duck #{Init.DuckID} throw fallback MoveTo complete")
+        else:
+            Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: AnimateThrow — no fort_character")
+            Sleep(0.5)
 
     OnPlayerJumped(Char : fort_character) : void =
         Print("[TrailMovmnt] Duck #{Init.DuckID} OnPlayerJumped fired — setting JumpPending")

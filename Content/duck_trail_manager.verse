@@ -85,6 +85,21 @@ duck_trail_manager := class(creative_device):
                 Print("[TrailMovmnt] StartAim — PopHeadDuck returned false (no trail)")
                 false
 
+    # Throw the held duck — signals ThrowTriggered, removes from HeldDucks
+    # Duck is NOT re-inserted into the trail (it's gone after throw)
+    ThrowDuck(Player : agent) : void =
+        Print("[TrailMovmnt] ThrowDuck called")
+        if (Duck := HeldDucks[Player]):
+            Print("[TrailMovmnt] ThrowDuck — found duck #{Duck.Init.DuckID}, signaling ThrowTriggered")
+            Duck.ThrowTriggered.Signal(0)
+            var NewMap : [agent]duck = map{}
+            for (Key -> Value : HeldDucks, Key <> Player):
+                if (set NewMap[Key] = Value) {}
+            set HeldDucks = NewMap
+            Print("[TrailMovmnt] ThrowDuck — duck #{Duck.Init.DuckID} thrown, HeldDucks cleaned")
+        else:
+            Print("[TrailMovmnt] ThrowDuck — no duck in HeldDucks for player")
+
     # Stop aiming — re-inserts held duck at head of trail
     StopAim(Player : agent) : void =
         Print("[TrailMovmnt] StopAim called")

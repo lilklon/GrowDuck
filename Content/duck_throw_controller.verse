@@ -1,14 +1,16 @@
-# Duck Throw Controller — pure input handler for aim press/release
+# Duck Throw Controller — input handler for aim (right click) and throw (left click)
 #
-# On press: tells trail manager to start aim on the head duck
-# On release: tells trail manager to stop aim
-# All duck behavior is handled by the duck itself.
+# Right click press: tells trail manager to start aim on the head duck
+# Right click release: tells trail manager to stop aim (duck returns to trail)
+# Left click while aimed: throws the duck along a parabolic arc
 #
 # EDITOR SETUP:
 # 1. Place this device in your level
 # 2. Wire TrailManager reference to your duck_trail_manager device
-# 3. Place an input_trigger_device, set its Input Action to "Primary Fire"
-# 4. Wire PrimaryFireInput to that input_trigger_device
+# 3. Place two input_trigger_devices:
+#    - AimInput → set Input Action to "Secondary Fire" (right click)
+#    - ThrowInput → set Input Action to "Primary Fire" (left click)
+# 4. Wire both to this device
 
 using { /Fortnite.com/Devices }
 using { /Fortnite.com/Playspaces }
@@ -21,7 +23,10 @@ duck_throw_controller := class(creative_device):
     TrailManager : duck_trail_manager = duck_trail_manager{}
 
     @editable
-    PrimaryFireInput : input_trigger_device = input_trigger_device{}
+    AimInput : input_trigger_device = input_trigger_device{}
+
+    @editable
+    ThrowInput : input_trigger_device = input_trigger_device{}
 
     # Tracks which players are currently aiming (key exists = aiming)
     var PlayersAiming : [agent]logic = map{}
@@ -29,33 +34,49 @@ duck_throw_controller := class(creative_device):
     OnBegin<override>()<suspends> : void =
         Playspace := Self.GetPlayspace()
         for (Player : Playspace.GetPlayers()):
-            PrimaryFireInput.Register(Player)
-        PrimaryFireInput.PressedEvent.Subscribe(OnPress)
-        PrimaryFireInput.ReleasedEvent.Subscribe(OnRelease)
-        Print("[ThrowController] Online")
+            AimInput.Register(Player)
+            ThrowInput.Register(Player)
+        AimInput.PressedEvent.Subscribe(OnAimPress)
+        AimInput.ReleasedEvent.Subscribe(OnAimRelease)
+        ThrowInput.PressedEvent.Subscribe(OnThrowPress)
+        Print("[ThrowController] Online — aim + throw inputs registered")
 
-    OnPress(Player : agent) : void =
-        Print("[TrailMovmnt] OnPress fired")
+    OnAimPress(Player : agent) : void =
+        Print("[TrailMovmnt] OnAimPress fired")
         if (PlayersAiming[Player]):
-            Print("[TrailMovmnt] OnPress BLOCKED — already in PlayersAiming")
+            Print("[TrailMovmnt] OnAimPress BLOCKED — already aiming")
         else:
-            Print("[TrailMovmnt] OnPress — calling StartAim")
+            Print("[TrailMovmnt] OnAimPress — calling StartAim")
             AimResult := TrailManager.StartAim(Player)
             if (AimResult?):
                 if (set PlayersAiming[Player] = true) {}
-                Print("[TrailMovmnt] OnPress — StartAim succeeded, player added to PlayersAiming")
+                Print("[TrailMovmnt] OnAimPress — StartAim succeeded")
             else:
-                Print("[TrailMovmnt] OnPress — StartAim returned false")
+                Print("[TrailMovmnt] OnAimPress — StartAim returned false")
 
-    OnRelease(Player : agent, Duration : float) : void =
-        Print("[TrailMovmnt] OnRelease fired, duration={Duration}")
+    OnAimRelease(Player : agent, Duration : float) : void =
+        Print("[TrailMovmnt] OnAimRelease fired, duration={Duration}")
         if (PlayersAiming[Player]):
-            Print("[TrailMovmnt] OnRelease — calling StopAim")
+            Print("[TrailMovmnt] OnAimRelease — calling StopAim")
             TrailManager.StopAim(Player)
             var NewMap : [agent]logic = map{}
             for (Key -> Value : PlayersAiming, Key <> Player):
                 if (set NewMap[Key] = Value) {}
             set PlayersAiming = NewMap
-            Print("[TrailMovmnt] OnRelease — player removed from PlayersAiming")
+            Print("[TrailMovmnt] OnAimRelease — player removed from PlayersAiming")
         else:
-            Print("[TrailMovmnt] OnRelease BLOCKED — player not in PlayersAiming")
+            Print("[TrailMovmnt] OnAimRelease BLOCKED — player not aiming")
+
+    OnThrowPress(Player : agent) : void =
+        Print("[TrailMovmnt] OnThrowPress fired")
+        if (PlayersAiming[Player]):
+            Print("[TrailMovmnt] OnThrowPress — player is aiming, calling ThrowDuck")
+            TrailManager.ThrowDuck(Player)
+            # Remove from PlayersAiming — duck is gone, no longer aiming
+            var NewMap : [agent]logic = map{}
+            for (Key -> Value : PlayersAiming, Key <> Player):
+                if (set NewMap[Key] = Value) {}
+            set PlayersAiming = NewMap
+            Print("[TrailMovmnt] OnThrowPress — throw dispatched, player removed from PlayersAiming")
+        else:
+            Print("[TrailMovmnt] OnThrowPress BLOCKED — player not aiming")
