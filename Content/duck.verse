@@ -1,4 +1,5 @@
 using { /Fortnite.com/Devices }
+using { /Fortnite.com/Devices/CreativeAnimation }
 using { /Fortnite.com/Characters }
 using { /Fortnite.com/Playspaces }
 using { /Verse.org/Simulation }
@@ -207,16 +208,14 @@ duck := class:
 
     # Follow logic — head duck uses path buffer with delay from player,
     # non-head ducks chase leader duck directly. Whole trail moves as one unit.
+    # Uses animation_controller + keyframe_delta for smooth engine-interpolated movement.
     FollowTarget()<suspends> : void =
         # Get delay frames from trail manager (default 30 = 0.5s at 60fps)
         var DelayFrames : int = 30
         if (Manager := Init.TrailManager?):
             set DelayFrames = Manager.TrailDelayFrames
 
-        # Jump subscription — only for head duck following a player
-        # DISABLED: duck jump now handled naturally via PathBuffer Z tracking
-        # if (Agent := LeaderAgent?, FortChar := Agent.GetFortCharacter[]):
-        #     FortChar.JumpedEvent().Subscribe(OnPlayerJumped)
+        # Jump subscription DISABLED — PathBuffer Z tracking handles it
         Print("[TrailMovmnt] Duck #{Init.DuckID} jump subscription DISABLED — using PathBuffer Z instead")
 
         # Volume subscription: only needed when no trail manager (legacy fallback)
@@ -229,13 +228,21 @@ duck := class:
 
         FollowDist := Init.FollowDistance
         FollowDistSq := FollowDist * FollowDist
+        UpAxis := vector3{X := 0.0, Y := 0.0, Z := 1.0}
+
+        # Get animation controller for smooth keyframed movement
+        var MaybeAC : ?animation_controller = false
+        if (AC := Init.Prop.GetAnimationController[]):
+            set MaybeAC = option{AC}
+            Print("[TrailMovmnt] Duck #{Init.DuckID} got animation_controller")
+        else:
+            Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no animation_controller, falling back to TeleportTo")
 
         Print("[TrailMovmnt] Duck #{Init.DuckID} entering follow loop, DelayFrames={DelayFrames}")
         var TickCount : int = 0
 
         loop:
             set TickCount = TickCount + 1
-            # Record path buffer every tick (even if jump interrupts movement)
             var TargetPos : ?vector3 = false
 
             # Head duck: record player position, read from buffer with delay
@@ -261,7 +268,7 @@ duck := class:
                 if (TickCount <= 3 or Mod[TickCount, 60] = 0):
                     Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no LeaderAgent and no LeaderDuck — orphaned tick={TickCount}")
 
-            # Jump check — flag set by callback, handled inline (no race, no spawn)
+            # Jump check — flag set by callback, handled inline
             if (JumpPending?):
                 set JumpPending = false
                 Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP START tick={TickCount}")
@@ -273,10 +280,9 @@ duck := class:
                 Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP APEX reached")
                 Init.Prop.MoveTo(JumpStart, JumpRot, 0.15)
                 Print("[TrailMovmnt] Duck #{Init.DuckID} JUMP LANDED tick={TickCount}")
-            # Held grenade: lerp toward character's hand position
+
+            # Held grenade: animate toward character's hand position
             else if (IsBeingAimed?):
-                if (TickCount <= 3 or Mod[TickCount, 60] = 0):
-                    Print("[TrailMovmnt] Duck #{Init.DuckID} aim tick={TickCount}")
                 if (Agent := FollowingPlayer?):
                     if (FortChar := Agent.GetFortCharacter[]):
                         CharTransform := FortChar.GetTransform()
@@ -286,16 +292,39 @@ duck := class:
                         HandTarget := CharTransform.Translation + Forward + Right + Up
                         DuckPos := Init.Prop.GetTransform().Translation
                         Alpha := 0.2
-                        NewPos := vector3{
-                            X := DuckPos.X + (HandTarget.X - DuckPos.X) * Alpha,
-                            Y := DuckPos.Y + (HandTarget.Y - DuckPos.Y) * Alpha,
-                            Z := DuckPos.Z + (HandTarget.Z - DuckPos.Z) * Alpha}
-                        if (Init.Prop.TeleportTo[NewPos, CharTransform.Rotation]) {}
+                        DeltaX := (HandTarget.X - DuckPos.X) * Alpha
+                        DeltaY := (HandTarget.Y - DuckPos.Y) * Alpha
+                        DeltaZ := (HandTarget.Z - DuckPos.Z) * Alpha
+                        # Rotation: face same direction as character
+                        DuckFwd := Init.Prop.GetTransform().Rotation.GetLocalForward()
+                        CurrentYaw := ArcTan(DuckFwd.Y, DuckFwd.X)
+                        CharFwd := CharTransform.Rotation.GetLocalForward()
+                        TargetYaw := ArcTan(CharFwd.Y, CharFwd.X)
+                        DeltaYaw := TargetYaw - CurrentYaw
+                        if (AC := MaybeAC?):
+                            AC.SetAnimation(
+                                array{keyframe_delta{
+                                    DeltaLocation := vector3{X := DeltaX, Y := DeltaY, Z := DeltaZ},
+                                    DeltaRotation := MakeRotation(UpAxis, DeltaYaw),
+                                    Time := 0.033}},
+                                ?Mode := animation_mode.OneShot)
+                            AC.Play()
+                            AC.AwaitNextKeyframe()
+                        else:
+                            NewPos := vector3{
+                                X := DuckPos.X + DeltaX,
+                                Y := DuckPos.Y + DeltaY,
+                                Z := DuckPos.Z + DeltaZ}
+                            if (Init.Prop.TeleportTo[NewPos, CharTransform.Rotation]) {}
+                            Sleep(0.033)
                     else:
                         Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: aimed but GetFortCharacter failed")
+                        Sleep(0.033)
                 else:
                     Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: aimed but no FollowingPlayer")
-                Sleep(0.0166666667)
+                    Sleep(0.033)
+
+            # Normal follow: animate toward target position
             else if (Target := TargetPos?):
                 DuckPos := Init.Prop.GetTransform().Translation
                 Dx := Target.X - DuckPos.X
@@ -304,21 +333,38 @@ duck := class:
                 if (DistSq > FollowDistSq):
                     Dist := Sqrt(DistSq)
                     Ratio := (Dist - FollowDist) / Dist
-                    NewPos := vector3{
-                        X := DuckPos.X + Dx * Ratio,
-                        Y := DuckPos.Y + Dy * Ratio,
-                        Z := Target.Z}
+                    FollowAlpha := 0.6
+                    DeltaX := Dx * Ratio * FollowAlpha
+                    DeltaY := Dy * Ratio * FollowAlpha
+                    DeltaZ := (Target.Z - DuckPos.Z) * FollowAlpha
+                    # Rotation: face movement direction
+                    DuckFwd := Init.Prop.GetTransform().Rotation.GetLocalForward()
+                    CurrentYaw := ArcTan(DuckFwd.Y, DuckFwd.X)
                     LookYaw := ArcTan(Dy, Dx)
-                    UpAxis := vector3{X := 0.0, Y := 0.0, Z := 1.0}
-                    LookRot := MakeRotation(UpAxis, LookYaw)
-                    Sleep(0.1)
-                    Init.Prop.MoveTo(NewPos, LookRot, 0.15)
+                    DeltaYaw := LookYaw - CurrentYaw
+                    if (AC := MaybeAC?):
+                        AC.SetAnimation(
+                            array{keyframe_delta{
+                                DeltaLocation := vector3{X := DeltaX, Y := DeltaY, Z := DeltaZ},
+                                DeltaRotation := MakeRotation(UpAxis, DeltaYaw),
+                                Time := 0.05}},
+                            ?Mode := animation_mode.OneShot)
+                        AC.Play()
+                        AC.AwaitNextKeyframe()
+                    else:
+                        NewPos := vector3{
+                            X := DuckPos.X + DeltaX,
+                            Y := DuckPos.Y + DeltaY,
+                            Z := DuckPos.Z + DeltaZ}
+                        LookRot := MakeRotation(UpAxis, LookYaw)
+                        if (Init.Prop.TeleportTo[NewPos, LookRot]) {}
+                        Sleep(0.05)
                 else:
-                    Sleep(0.15)
+                    Sleep(0.05)
             else:
                 if (TickCount <= 3 or Mod[TickCount, 60] = 0):
                     Print("[TrailMovmnt] Duck #{Init.DuckID} WARN: no target — IsBeingAimed=false, TargetPos=false tick={TickCount}")
-                Sleep(0.15)
+                Sleep(0.05)
 
     # Legacy follow — kept for backwards compat when no trail manager is present
     FollowPlayer(Player : agent)<suspends> : void =

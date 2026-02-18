@@ -39,11 +39,6 @@
 		},
 		"experimental":
 		{
-			"sceneGraph":
-			{
-				"bIsSceneGraphSystemAllowed": true,
-				"bEnableOneFilePerEntity": false
-			},
 			"personaDevice":
 			{
 				"bEnablePersonaDevice": false

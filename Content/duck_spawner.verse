@@ -160,6 +160,7 @@ duck_spawner := class(creative_device):
             ScaleVec := vector3{X := DebugScale, Y := DebugScale, Z := DebugScale}
             SpawnXform := transform{Translation := SpawnPos, Rotation := IdentityRotation(), Scale := ScaleVec}
             if (DuckProp := SpawnProp(Asset, SpawnXform)(0)?):
+                DuckProp.SetDynamic(true)
                 DuckID := NextDuckID
                 if (set UnclaimedDucks[DuckID] = DuckProp) {}
                 DuckVfx := AcquireVFX(DuckID)

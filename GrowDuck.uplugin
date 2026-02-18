@@ -26,6 +26,5 @@
 		"libraryFolderMode": "Absent",
 		"libraryCustomPath": ""
 	},
-	"builtInAutoActivate": false,
-	"EnableSceneGraph": true
+	"builtInAutoActivate": false
 }
